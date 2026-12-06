@@ -72,10 +72,12 @@ struct Settings {
   uint32_t cFlagBlue   = 0x0040FF;   // прапор у спокійному стані
   uint32_t cFlagYellow = 0xFFE000;   // лимонний, щоб не зливався з «частково»
   uint16_t ledUid[MAX_LEDS];     // ledUid[led] = UID області чи району, 0 — не прив'язано
+  uint16_t ledExtra[MAX_LEDS][EXTRA_PER_LED];  // додаткові локації того самого світлодіода, 0 — немає
 };
 
 Settings cfg;
 uint8_t ledParent[MAX_LEDS];     // UID області, якщо світлодіод прив'язаний до району; інакше 0
+uint8_t ledExtraParent[MAX_LEDS][EXTRA_PER_LED];  // те саме для додаткових локацій
 // Положення кожного світлодіода на карті (за областю, до якої він належить)
 uint8_t ledX[MAX_LEDS], ledY[MAX_LEDS];   // 0..255: захід→схід, північ→південь
 uint8_t ledDist[MAX_LEDS];                // відстань від центру країни, 0..255
@@ -114,6 +116,8 @@ void rebuildParents() {
   for (int i = 0; i < MAX_LEDS; i++) {
     const uint16_t uid = cfg.ledUid[i];
     ledParent[i] = uid ? parentOf(uid) : 0;
+    for (int k = 0; k < EXTRA_PER_LED; k++)
+      ledExtraParent[i][k] = cfg.ledExtra[i][k] ? parentOf(cfg.ledExtra[i][k]) : 0;
     // район бере положення своєї області
     const uint8_t ob = ledParent[i] ? ledParent[i] : (uint8_t)(uid < 32 ? uid : 0);
     ledX[i] = OBLAST_POS[ob][0];
@@ -128,6 +132,7 @@ void rebuildParents() {
 // За замовчуванням: перші 27 світлодіодів — області в порядку старої прошивки
 void defaultMap() {
   for (int i = 0; i < MAX_LEDS; i++) cfg.ledUid[i] = (i < 27) ? DEFAULT_OBLAST_UIDS[i] : 0;
+  memset(cfg.ledExtra, 0, sizeof(cfg.ledExtra));
 }
 
 void loadSettings() {
@@ -167,6 +172,7 @@ void loadSettings() {
   cfg.cFlagYellow = prefs.getUInt("cFlY", cfg.cFlagYellow);
   defaultMap();
   if (prefs.getBytesLength("umap") == sizeof(cfg.ledUid)) prefs.getBytes("umap", cfg.ledUid, sizeof(cfg.ledUid));
+  if (prefs.getBytesLength("umapx") == sizeof(cfg.ledExtra)) prefs.getBytes("umapx", cfg.ledExtra, sizeof(cfg.ledExtra));
   prefs.end();
 
   cfg.ledCount  = constrain(cfg.ledCount, 1, MAX_LEDS);
@@ -215,6 +221,7 @@ void saveMap() {
   prefs.begin("amap", false);
   prefs.putUShort("cnt", cfg.ledCount);
   prefs.putBytes("umap", cfg.ledUid, sizeof(cfg.ledUid));
+  prefs.putBytes("umapx", cfg.ledExtra, sizeof(cfg.ledExtra));
   prefs.end();
 }
 
@@ -867,6 +874,27 @@ void applyStripConfig() {
   strip.show();
 }
 
+// Наскільки серйозний стан: з кількох локацій світлодіод показує найсерйознішу
+static uint8_t chRank(char c) {
+  switch (c) {
+    case 'A': case 'R': return 4;
+    case 'Y': return 3;
+    case 'P': return 2;
+    case 'N': return 1;
+    default:  return 0;
+  }
+}
+
+// Стан однієї локації: тривога на всю область поширюється і на її райони
+static char locCh(const char *a, uint16_t len, uint16_t uid, uint8_t parent) {
+  char ch = uid < len ? a[uid] : ' ';
+  if (parent && parent < len && (ch == 'N' || ch == ' ')) {
+    const char p = a[parent];
+    if (p == 'A' || p == 'R' || p == 'Y') ch = p;
+  }
+  return ch;
+}
+
 void render() {
   Mode m = mode;
   if (m != Mode::Normal && (int32_t)(millis() - modeUntil) >= 0) { mode = Mode::Normal; m = Mode::Normal; }
@@ -916,7 +944,10 @@ void render() {
       if ((int)i == identLed) c = 0xFFFFFF;
       else if (uid)           c = 0x060606;
     } else if (m == Mode::Highlight) {
-      if (uid && (uid == hlUid || parent == hlUid)) c = scaleColor(0xFFFFFF, blink);
+      bool hit = uid && (uid == hlUid || parent == hlUid);
+      for (int k = 0; k < EXTRA_PER_LED && !hit; k++)
+        hit = cfg.ledExtra[i][k] && (cfg.ledExtra[i][k] == hlUid || ledExtraParent[i][k] == hlUid);
+      if (hit) c = scaleColor(0xFFFFFF, blink);
     } else if (!uid || (!cfg.ledOn && !test)) {
       c = 0;                                     // не прив'язаний або карту вимкнено
     } else if (!hasData && (!connected || lastHttp == 0)) {
@@ -929,11 +960,13 @@ void render() {
       if (test) {
         ch = (tch == 'M') ? "NNNRYP"[hash32(uid) % 6] : tch;
       } else {
-        ch = uid < len ? a[uid] : ' ';
-        // тривога на всю область поширюється і на її райони
-        if (parent && parent < len && (ch == 'N' || ch == ' ')) {
-          char p = a[parent];
-          if (p == 'A' || p == 'R' || p == 'Y') ch = p;
+        ch = locCh(a, len, uid, parent);
+        // кілька локацій на одному світлодіоді (наприклад, Київська обл. + м. Київ)
+        for (int k = 0; k < EXTRA_PER_LED; k++) {
+          const uint16_t xu = cfg.ledExtra[i][k];
+          if (!xu) continue;
+          const char xc = locCh(a, len, xu, ledExtraParent[i][k]);
+          if (chRank(xc) > chRank(ch)) ch = xc;
         }
       }
       const uint8_t lvl = alertLevel(cfg.alertAnim, i, t);
@@ -999,6 +1032,19 @@ DNSServer dns;
 char devName[24];
 uint32_t staConnectedSince = 0;
 uint32_t staLostSince = 0;
+uint32_t wifiLastTry = 0;        // коли востаннє самі запускали підключення
+uint32_t wifiDownSince = 0;      // відколи немає зв'язку (0 = зв'язок є)
+volatile uint8_t wifiReason = 0; // причина останнього відключення (для монітора порту)
+
+// Запуск підключення до збереженої мережі
+void wifiBegin() {
+  WiFi.disconnect(false);
+  WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+#if defined(LOW_TX_POWER) && LOW_TX_POWER
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+#endif
+  wifiLastTry = millis();
+}
 
 void startAP() {
   if (apActive) return;
@@ -1035,6 +1081,28 @@ void wifiWatch() {
   }
   if (!now && wasConnected) staLostSince = millis();
   wasConnected = now;
+
+  if (now) wifiDownSince = 0;
+  else if (!wifiDownSince) wifiDownSince = millis() | 1;
+
+  // Вбудований autoReconnect ядра здається після причини «мережу не знайдено»
+  // (роутер вимкнений чи ще вантажиться після світла) — далі перепідключаємо самі.
+  // Поки хтось налаштовує карту через її точку доступу, пробуємо рідше,
+  // бо пошук мережі перемикає радіоканал і заважає сторінці налаштувань.
+  if (!now && cfg.ssid.length()) {
+    const bool apInUse = apActive && WiFi.softAPgetStationNum() > 0;
+    const uint32_t gap = apInUse ? 120000 : 30000;
+    if (millis() - wifiLastTry > gap) {
+      Serial.printf("[wifi] немає зв'язку (причина %u), підключаюся знову\n", (unsigned)wifiReason);
+      wifiBegin();
+    }
+    // Остання страховка: 30 хв без мережі і ніхто не налаштовує — перезапуск
+    if (!apInUse && millis() - wifiDownSince > 30UL * 60000UL) {
+      Serial.println("[wifi] 30 хв без мережі, перезапуск");
+      delay(200);
+      ESP.restart();
+    }
+  }
 
   // Після хвилини стабільного зв'язку точка доступу більше не потрібна
   if (now && apActive && millis() - staConnectedSince > 60000) stopAP();
@@ -1155,6 +1223,11 @@ void handleGetConfig() {
   d["ssid"]        = cfg.ssid;
   JsonArray m = d["map"].to<JsonArray>();
   for (uint16_t i = 0; i < cfg.ledCount; i++) m.add(cfg.ledUid[i]);
+  JsonArray x = d["extra"].to<JsonArray>();      // додаткові локації кожного світлодіода
+  for (uint16_t i = 0; i < cfg.ledCount; i++) {
+    JsonArray e = x.add<JsonArray>();
+    for (int k = 0; k < EXTRA_PER_LED; k++) if (cfg.ledExtra[i][k]) e.add(cfg.ledExtra[i][k]);
+  }
   sendJson(d);
 }
 
@@ -1283,9 +1356,20 @@ void handleSetMap() {
   JsonArray m = d["map"].as<JsonArray>();
   if (m.isNull() || m.size() == 0) { server.send(400, "application/json", "{\"error\":\"no map\"}"); return; }
   uint16_t n = m.size() > MAX_LEDS ? MAX_LEDS : m.size();
+  JsonArray xm = d["extra"].as<JsonArray>();
   for (uint16_t i = 0; i < MAX_LEDS; i++) {
     int u = (i < n) ? (m[i] | 0) : 0;
     cfg.ledUid[i] = (u > 0 && u < ALERT_BUF) ? u : 0;
+    for (int k = 0; k < EXTRA_PER_LED; k++) cfg.ledExtra[i][k] = 0;
+    if (i >= n || xm.isNull() || i >= xm.size()) continue;
+    int k = 0;
+    for (JsonVariant v : xm[i].as<JsonArray>()) {
+      const int xu = v | 0;
+      if (xu <= 0 || xu >= ALERT_BUF || xu == cfg.ledUid[i] || k >= EXTRA_PER_LED) continue;
+      if (k == 1 && cfg.ledExtra[i][0] == xu) continue;      // без повторів
+      if (!cfg.ledUid[i]) { cfg.ledUid[i] = xu; continue; }   // основна локація не буває порожньою
+      cfg.ledExtra[i][k++] = xu;
+    }
   }
   rebuildParents();
   if (n != cfg.ledCount) { cfg.ledCount = n; stripDirty = true; }
@@ -1485,12 +1569,12 @@ void setup() {
   WiFi.setHostname(devName);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+    wifiReason = info.wifi_sta_disconnected.reason;
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
   if (cfg.ssid.length()) {
-    WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
-#if defined(LOW_TX_POWER) && LOW_TX_POWER
-    WiFi.setTxPower(WIFI_POWER_8_5dBm);          // дешеві C3 SuperMini нестабільні на повній потужності
-#endif
+    wifiBegin();                                 // для C3 тут же обмежується потужність передавача
     uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(50);
   }

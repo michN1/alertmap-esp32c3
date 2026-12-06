@@ -186,6 +186,7 @@ details summary{cursor:pointer;color:var(--muted);font-size:var(--fs-sm);margin-
         <div class="pick" id="wizPick"></div>
         <div class="row">
           <button class="btn" id="wizBack">Назад</button>
+          <button class="btn" id="wizMore">Додати ще локацію</button>
           <button class="btn" id="wizSkip">Не прив'язувати</button>
           <button class="btn ghost" id="wizStop">Завершити</button>
         </div>
@@ -359,7 +360,8 @@ const ST={N:"спокійно",A:"тривога",R:"червоний рівен
 
 const $=s=>document.querySelector(s);
 const api=(u,b)=>fetch(u,b===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)}).then(r=>{if(!r.ok)throw new Error(r.status);return r.json()});
-let cfg=null, st=null, map=[], savedMap="[]", selObl=0, wiz=null;
+let cfg=null, st=null, map=[], ext=[], savedMap="[]", selObl=0, wiz=null;
+const MAXLOC=3;   // локацій на один світлодіод (основна + 2 додаткові)
 
 function toast(t){const e=$("#toast");e.textContent=t;e.classList.add("on");clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove("on"),2200)}
 function fmtAge(s){if(s<0)return"—";if(s<60)return s+" с тому";if(s<3600)return Math.floor(s/60)+" хв тому";return Math.floor(s/3600)+" год тому"}
@@ -372,9 +374,26 @@ function stOf(uid){
   return c;
 }
 const stCls=c=>c==="A"||c==="R"?"red":c==="Y"?"yellow":c==="P"?"partial":"";
-const ledsOf=uid=>map.reduce((a,v,i)=>(v===uid&&a.push(i),a),[]);
-const ledsIn=o=>map.reduce((a,v,i)=>((v===o||PARENT[v]===o)&&a.push(i),a),[]);
-const dirty=()=>JSON.stringify(map)!==savedMap;
+// map[i] — основна локація світлодіода, ext[i] — додаткові (до MAXLOC-1)
+function syncExt(){while(ext.length<map.length)ext.push([]);ext.length=map.length}
+const locsOf=i=>[map[i]].concat(ext[i]||[]).filter(Boolean);
+const ledsOf=uid=>map.reduce((a,v,i)=>(locsOf(i).includes(uid)&&a.push(i),a),[]);
+const ledsIn=o=>map.reduce((a,v,i)=>(locsOf(i).some(u=>u===o||PARENT[u]===o)&&a.push(i),a),[]);
+const mapJson=()=>JSON.stringify([map,ext]);
+const dirty=()=>mapJson()!==savedMap;
+const locNames=i=>locsOf(i).map(u=>NAME[u]||"UID "+u).join(" + ");
+// додати локацію до світлодіода, не стираючи наявні
+function addLoc(l,uid){
+  while(map.length<=l)map.push(0);syncExt();
+  if(locsOf(l).includes(uid))return true;
+  if(!map[l]){map[l]=uid;return true}
+  if(locsOf(l).length>=MAXLOC){toast("На одному світлодіоді до "+MAXLOC+" локацій");return false}
+  ext[l].push(uid);return true;
+}
+function removeLoc(l,uid){
+  syncExt();
+  if(map[l]===uid)map[l]=ext[l].shift()||0;else ext[l]=ext[l].filter(x=>x!==uid);
+}
 
 // вкладки
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{
@@ -414,17 +433,18 @@ function paintBind(){
   $("#mapDirty").hidden=!d;$("#mapClean").hidden=d;$("#mapSave").disabled=!d;
   if($("details").open)renderTable();
 }
-function afterEdit(){$("#ledCount").value=map.length;paintBind();paintLive()}
+function afterEdit(){syncExt();$("#ledCount").value=map.length;paintBind();paintLive()}
 
 // панель області на вкладці «Карта»
 function showRegion(o){
   selObl=o;
   const rows=[[o,RA[o]?"Вся область":"Уся територія"]].concat(RA[o]||[]);
-  const chips=u=>{const l=ledsOf(u);return l.length?l.map(x=>`<span class="chip">№${x}<button aria-label="Відв'язати" data-l="${x}">×</button></span>`).join(""):'<span class="faint">—</span>'};
+  const chips=u=>{const l=ledsOf(u);return l.length?l.map(x=>`<span class="chip" title="${locNames(x)}">№${x}${locsOf(x).length>1?" +"+(locsOf(x).length-1):""}<button aria-label="Відв'язати" data-l="${x}" data-u="${u}">×</button></span>`).join(""):'<span class="faint">—</span>'};
   $("#regPanel").innerHTML=`
     <h2>${NAME[o]}</h2>
     <div class="rrows">${rows.map(x=>`<div class="rrow"><div><div class="rn">${x[1]}</div><span class="stt" data-st="${x[0]}"></span></div><div class="chips">${chips(x[0])}</div></div>`).join("")}</div>
     <h3>Додати світлодіод</h3>
+    <p class="note" style="margin-top:0">Якщо світлодіод уже прив'язаний деінде, локація додасться до нього, а не замінить. На одному світлодіоді до ${MAXLOC} локацій, він показує найсерйознішу з них.</p>
     <div class="row">
       <select id="addTo" style="flex:1 1 150px">${rows.map(x=>`<option value="${x[0]}">${x[1]}</option>`).join("")}</select>
       <input type="number" id="addLed" min="0" placeholder="№ LED" style="width:96px;flex:none">
@@ -434,9 +454,10 @@ function showRegion(o){
       <button class="btn" id="hlBtn">Підсвітити</button>
       <button class="btn primary" id="saveHere" ${dirty()?"":"disabled"}>Зберегти</button>
     </div>`;
-  $("#regPanel").querySelectorAll(".chip button").forEach(b=>b.onclick=()=>{map[+b.dataset.l]=0;afterEdit();showRegion(o)});
+  $("#regPanel").querySelectorAll(".chip button").forEach(b=>b.onclick=()=>{removeLoc(+b.dataset.l,+b.dataset.u);afterEdit();showRegion(o)});
   $("#addBtn").onclick=()=>{const l=parseInt($("#addLed").value);if(isNaN(l)||l<0||l>299)return toast("Номер від 0 до 299");
-    const to=+$("#addTo").value;while(map.length<=l)map.push(0);map[l]=to;afterEdit();showRegion(o);$("#addTo").value=to};
+    const to=+$("#addTo").value;if(!addLoc(l,to))return;afterEdit();showRegion(o);$("#addTo").value=to;
+    if(locsOf(l).length>1)toast("№"+l+": "+locNames(l))};
   $("#hlBtn").onclick=()=>api("/api/highlight",{uid:o}).then(()=>toast("Підсвічено на 4 секунди")).catch(()=>toast("Не вдалося"));
   $("#saveHere").onclick=saveMap;
   paintLive();
@@ -449,21 +470,28 @@ function wizShow(){
   wiz.obl=0;
   $("#wizLed").textContent="№"+wiz.led;$("#wizOf").textContent="з "+(wiz.count-1);
   const u=map[wiz.led];
-  $("#wizHint").textContent=u?`Зараз прив'язаний до: ${NAME[u]||"UID "+u}. Торкніться області, щоб змінити.`:"Торкніться області, де горить цей світлодіод.";
+  $("#wizHint").textContent=wiz.more?`Зараз: ${locNames(wiz.led)}. Торкніться області, яку додати до цього світлодіода.`
+    :u?`Зараз прив'язаний до: ${locNames(wiz.led)}. Торкніться області, щоб змінити.`:"Торкніться області, де горить цей світлодіод.";
+  $("#wizMore").disabled=!u||locsOf(wiz.led).length>=MAXLOC;
+  $("#wizMore").textContent=wiz.more?"Скасувати додавання":"Додати ще локацію";
   $("#wizPick").innerHTML="";
   paintBind();
   api("/api/identify",{led:wiz.led,count:wiz.count}).catch(()=>toast("Пристрій не відповідає"));
 }
-function wizAssign(uid){map[wiz.led]=uid;paintLive();wizNext()}
+function wizAssign(uid){
+  syncExt();
+  if(wiz.more&&uid){addLoc(wiz.led,uid);wiz.more=false;paintLive();return wizShow()}   // лишаємось на цьому ж світлодіоді
+  map[wiz.led]=uid;ext[wiz.led]=[];wiz.more=false;paintLive();wizNext()}
 function wizNext(){if(wiz.led<wiz.count-1){wiz.led++;wizShow()}else{wizEnd();toast("Усі світлодіоди пройдено. Не забудьте зберегти.")}}
 function wizEnd(){wiz=null;wizShow();api("/api/identify",{led:-1}).catch(()=>{})}
 $("#wizGo").onclick=()=>{
   const n=Math.max(1,Math.min(300,parseInt($("#ledCount").value)||27));
-  while(map.length<n)map.push(0);map.length=n;
-  wiz={led:Math.max(0,Math.min(n-1,parseInt($("#wizStart").value)||0)),count:n,obl:0};
+  while(map.length<n)map.push(0);map.length=n;syncExt();
+  wiz={more:false,led:Math.max(0,Math.min(n-1,parseInt($("#wizStart").value)||0)),count:n,obl:0};
   wizShow();
 };
-$("#wizBack").onclick=()=>{if(wiz.led>0){wiz.led--;wizShow()}};
+$("#wizBack").onclick=()=>{if(wiz.led>0){wiz.led--;wiz.more=false;wizShow()}};
+$("#wizMore").onclick=()=>{wiz.more=!wiz.more;wizShow()};
 $("#wizSkip").onclick=()=>wizAssign(0);
 $("#wizStop").onclick=wizEnd;
 setInterval(()=>{if(wiz)api("/api/identify",{led:wiz.led,count:wiz.count}).catch(()=>{})},30000);
@@ -480,7 +508,8 @@ function bindTap(o){
 }
 
 function saveMap(){
-  api("/api/map",{map}).then(()=>{savedMap=JSON.stringify(map);paintBind();if(selObl)showRegion(selObl);toast("Прив'язку збережено")}).catch(()=>toast("Помилка збереження"));
+  syncExt();
+  api("/api/map",{map,extra:ext}).then(()=>{savedMap=mapJson();paintBind();if(selObl)showRegion(selObl);toast("Прив'язку збережено")}).catch(()=>toast("Помилка збереження"));
 }
 $("#mapSave").onclick=saveMap;
 
@@ -490,11 +519,22 @@ const LOCG=R.slice().sort((a,b)=>a[1].localeCompare(b[1],"uk")).map(r=>
 $("#homeUid").innerHTML='<option value="0">— не вибрано</option>'+LOCG;
 function renderTable(){
   const opts='<option value="0">— не прив\'язано</option>'+LOCG;
-  $("#mapTable").innerHTML=map.map((v,i)=>`<tr><td>№${i}</td><td><select data-l="${i}">${opts}</select></td></tr>`).join("");
-  $("#mapTable").querySelectorAll("select").forEach(s=>{s.value=map[+s.dataset.l];s.onchange=()=>{map[+s.dataset.l]=+s.value;paintBind();paintLive()}});
+  syncExt();
+  const sel=(i,k)=>`<select data-l="${i}" data-k="${k}" style="flex:1 1 180px">${k?opts.replace("— не прив\'язано","— прибрати"):opts}</select>`;
+  $("#mapTable").innerHTML=map.map((v,i)=>`<tr><td>№${i}</td><td><div class="row" style="gap:var(--s2)">${sel(i,0)}${ext[i].map((x,k)=>sel(i,k+1)).join("")}${v&&locsOf(i).length<MAXLOC?`<button class="btn" data-add="${i}" aria-label="Додати локацію" title="Додати ще локацію до цього світлодіода">+</button>`:""}</div></td></tr>`).join("");
+  $("#mapTable").querySelectorAll("select").forEach(s=>{const i=+s.dataset.l,k=+s.dataset.k;
+    s.value=k?ext[i][k-1]:map[i];
+    s.onchange=()=>{const v=+s.value;
+      if(!k){map[i]=v;if(!v)ext[i]=[];else ext[i]=ext[i].filter(x=>x!==v)}
+      else if(!v||locsOf(i).includes(v))ext[i].splice(k-1,1);else ext[i][k-1]=v;
+      paintBind();paintLive();renderTable()}});
+  $("#mapTable").querySelectorAll("[data-add]").forEach(b=>b.onclick=()=>{
+    // нова порожня позиція: перша вільна локація з тієї самої області
+    const i=+b.dataset.add,o=PARENT[map[i]]||map[i],c=[o].concat((RA[o]||[]).map(x=>x[0])).find(u=>!locsOf(i).includes(u));
+    if(c)ext[i].push(c);paintBind();paintLive();renderTable()});
 }
 $("details").addEventListener("toggle",e=>{if(e.target.open)renderTable()});
-$("#ledCount").onchange=()=>{const n=Math.max(1,Math.min(300,parseInt($("#ledCount").value)||1));while(map.length<n)map.push(0);map.length=n;paintBind();paintLive()};
+$("#ledCount").onchange=()=>{const n=Math.max(1,Math.min(300,parseInt($("#ledCount").value)||1));while(map.length<n)map.push(0);map.length=n;syncExt();paintBind();paintLive()};
 
 // налаштування
 const F=["api","interval","pin","bright","calmMode","calmLevel","alertAnim","calmAnim","animSpeed","cRed","cYellow","cPartial","cCalm","cError","cFlagBlue","cFlagYellow","nightBright","nightFrom","nightTo","mqttPort","homeUid"];
@@ -602,7 +642,7 @@ function paintState(){
   const kv=(o)=>Object.entries(o).map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join("");
   const act=R.filter(r=>"ARY".includes(stOf(r[0]))).length, part=R.filter(r=>stOf(r[0])==="P").length;
   $("#kvState").innerHTML=kv({"Останнє оновлення":fmtAge(s.age),"Код відповіді":s.http,"Успішних / помилок":s.ok+" / "+s.err,"Тривога в областях":s.alerts?act+" повністю, "+part+" частково":"—"});
-  $("#kvSys").innerHTML=kv({"Прошивка":"v"+s.ver,"Веб-інтерфейс":"v2.6.2 · 26.11.2026 02:00","Мережа":s.wifi?s.ssid:"—","IP":s.wifi?s.ip:"192.168.4.1","Сигнал":s.wifi?s.rssi+" dBm":"—","Працює":fmtUp(s.uptime),"Чип":s.chip,"Вільна пам'ять":Math.round(s.heap/1024)+" КБ","Час NTP":s.timeOk?"синхронізовано":"—","Яскравість зараз":s.bright,"Світлодіоди":s.led?s.led.count+" шт. на GPIO "+s.led.pin:"—","Кадрів показано":s.led?s.led.frames+(s.led.busy?" (зупинено)":""):"—","Запас стека / причина запуску":s.led?s.led.stack+" / "+s.reset:"—","Збірка":s.build||"—"});
+  $("#kvSys").innerHTML=kv({"Прошивка":"v"+s.ver,"Веб-інтерфейс":"v2.7.0 · 06.12.2026 23:50","Мережа":s.wifi?s.ssid:"—","IP":s.wifi?s.ip:"192.168.4.1","Сигнал":s.wifi?s.rssi+" dBm":"—","Працює":fmtUp(s.uptime),"Чип":s.chip,"Вільна пам'ять":Math.round(s.heap/1024)+" КБ","Час NTP":s.timeOk?"синхронізовано":"—","Яскравість зараз":s.bright,"Світлодіоди":s.led?s.led.count+" шт. на GPIO "+s.led.pin:"—","Кадрів показано":s.led?s.led.frames+(s.led.busy?" (зупинено)":""):"—","Запас стека / причина запуску":s.led?s.led.stack+" / "+s.reset:"—","Збірка":s.build||"—"});
   const o=s.ota||{},ot={checking:"Перевіряю…",uptodate:"Встановлено останню версію (v"+o.latest+").",available:"Доступна версія v"+o.latest+", зараз встановлено v"+s.ver+".",
     installing:o.msg?"Встановлено: "+o.msg+"…":o.stage===1?"Завантажую веб-сторінку… Не вимикайте живлення.":"Записую прошивку: "+(o.pct||0)+"%. Не вимикайте живлення.",error:"Помилка: "+o.msg};
   if(o.st==="installing"){otaRun=true;bar("otaBar",o.stage===2?Math.max(3,o.pct):3);$("#otaInfo").textContent=ot.installing;$("#otaInstall").hidden=true}
@@ -619,7 +659,7 @@ function paintState(){
 }
 function poll(){api("/api/state").then(d=>{st=d;paintState();paintLive()}).catch(()=>{st=null;paintState()})}
 
-function load(){return api("/api/config").then(c=>{cfg=c;map=c.map.slice();savedMap=JSON.stringify(map);
+function load(){return api("/api/config").then(c=>{cfg=c;map=c.map.slice();ext=(c.extra||[]).map(a=>a.slice());syncExt();savedMap=mapJson();
   $("#ledCount").value=map.length;fillCfg();$("#otaRepo").value=c.otaRepo||"";$("#otaAuto").value=c.otaAuto?1:0;paintBind();paintLive();if(c.ssid)$("#ssid").value=c.ssid})}
 
 buildMap($("#mapLive"),showRegion);
